@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { Task } from "../../task/index";
+import { Task, TaskDetachedError } from "../../task/index";
 import { MemoryCacheStore, cache, staleWhileRevalidate } from "../index";
 
 const createDeferred = <T>() => {
@@ -14,6 +14,11 @@ const createDeferred = <T>() => {
     reject = rej;
   });
   return { promise, resolve, reject };
+};
+
+const flushMicrotasks = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
 };
 
 describe("MemoryCacheStore", () => {
@@ -79,29 +84,108 @@ describe("Task.pipe integration", () => {
     await expect(task.run()).resolves.toBe("updated");
     vi.useRealTimers();
   });
+
+  it("allows detached source execution to populate the cache", async () => {
+    const store = new MemoryCacheStore();
+    const deferred = createDeferred<string>();
+    const task = new Task(() => deferred.promise).pipe(cache("key", store));
+
+    const run = task.run();
+    task.detach();
+    await expect(run).rejects.toBeInstanceOf(TaskDetachedError);
+
+    deferred.resolve("cached");
+    await deferred.promise;
+    await flushMicrotasks();
+    expect(store.get<string>("key")?.value).toBe("cached");
+  });
 });
 
 describe("cache", () => {
-  it("rejects negative ttl at runtime", async () => {
+  it("rejects invalid ttl when applying the operator", () => {
     const store = new MemoryCacheStore();
-    const taskFn = cache<string, []>("key", store, { ttl: -1 })(
-      async () => "data",
-    );
 
-    await expect(taskFn()).rejects.toThrow(
-      "cache ttl must be a non-negative finite number",
+    for (const ttl of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        cache<string>("key", store, { ttl })(async () => "data"),
+      ).toThrow("cache ttl must be a non-negative finite number");
+    }
+  });
+
+  it("rejects invalid dedupe when applying the operator", () => {
+    const store = new MemoryCacheStore();
+    expect(() =>
+      cache("key", store, { dedupe: "yes" as unknown as boolean })(
+        async () => "data",
+      ),
+    ).toThrow("cache dedupe must be a boolean");
+  });
+
+  it("rejects invalid static keys when applying the operator", () => {
+    const store = new MemoryCacheStore();
+    expect(() =>
+      cache({} as unknown as string, store)(async () => "data"),
+    ).toThrow("cache key must be a string, number, or symbol");
+  });
+
+  it("rejects invalid resolved keys through the promise boundary", async () => {
+    const store = new MemoryCacheStore();
+    const taskFn = cache<string, [string]>(
+      (() => ({})) as unknown as (value: string) => string,
+      store,
+    )(async () => "data");
+
+    await expect(taskFn("input")).rejects.toThrow(
+      "cache key must be a string, number, or symbol",
     );
   });
 
-  it("rejects NaN ttl at runtime", async () => {
+  it("preserves a promise boundary for synchronous source throws", async () => {
     const store = new MemoryCacheStore();
-    const taskFn = cache<string, []>("key", store, { ttl: Number.NaN })(
-      async () => "data",
-    );
+    const taskFn = cache<string>(
+      "key",
+      store,
+    )(() => {
+      throw new Error("sync boom");
+    });
 
-    await expect(taskFn()).rejects.toThrow(
-      "cache ttl must be a non-negative finite number",
-    );
+    const promise = taskFn();
+    expect(promise).toBeInstanceOf(Promise);
+    await expect(promise).rejects.toThrow("sync boom");
+  });
+
+  it("resolves cache keys from task arguments", async () => {
+    const store = new MemoryCacheStore();
+    let calls = 0;
+    const taskFn = cache<string, [string]>(
+      (id) => id,
+      store,
+    )(async (id) => {
+      calls += 1;
+      return `${id}-${calls}`;
+    });
+
+    await expect(taskFn("a")).resolves.toBe("a-1");
+    await expect(taskFn("b")).resolves.toBe("b-2");
+    await expect(taskFn("a")).resolves.toBe("a-1");
+    expect(calls).toBe(2);
+  });
+
+  it("uses the first arguments when a static-key request is deduped", async () => {
+    const store = new MemoryCacheStore();
+    const deferred = createDeferred<string>();
+    const source = vi.fn((id: string) => deferred.promise.then(() => id));
+    const taskFn = cache<string, [string]>("key", store)(source);
+
+    const first = taskFn("first");
+    const second = taskFn("second");
+    deferred.resolve("ready");
+
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      "first",
+      "first",
+    ]);
+    expect(source).toHaveBeenCalledTimes(1);
   });
 
   it("returns cached data when fresh", async () => {
@@ -198,6 +282,27 @@ describe("cache", () => {
     ]);
   });
 
+  it("prevents older concurrent requests from overwriting newer results", async () => {
+    const store = new MemoryCacheStore();
+    const firstRun = createDeferred<string>();
+    const secondRun = createDeferred<string>();
+    const source = vi
+      .fn<() => Promise<string>>()
+      .mockReturnValueOnce(firstRun.promise)
+      .mockReturnValueOnce(secondRun.promise);
+    const taskFn = cache<string>("key", store, { dedupe: false })(source);
+
+    const first = taskFn();
+    const second = taskFn();
+
+    secondRun.resolve("newer");
+    await expect(second).resolves.toBe("newer");
+    firstRun.resolve("older");
+    await expect(first).resolves.toBe("older");
+
+    expect(store.get<string>("key")?.value).toBe("newer");
+  });
+
   it("updates updatedAt when refreshing existing cache entry", async () => {
     const store = new MemoryCacheStore();
     let calls = 0;
@@ -221,74 +326,55 @@ describe("cache", () => {
 });
 
 describe("staleWhileRevalidate", () => {
-  it("requires ttl at runtime", async () => {
+  it("requires ttl when applying the operator", () => {
     const store = new MemoryCacheStore();
-    const taskFn = staleWhileRevalidate<string, []>(
-      "key",
-      store,
-      undefined as unknown as { ttl: number },
-    )(async () => "data");
-
-    await expect(taskFn()).rejects.toThrow(
-      "staleWhileRevalidate ttl must be a non-negative finite number",
-    );
+    expect(() =>
+      staleWhileRevalidate<string>(
+        "key",
+        store,
+        undefined as unknown as { ttl: number },
+      )(async () => "data"),
+    ).toThrow("staleWhileRevalidate ttl must be a non-negative finite number");
   });
 
-  it("rejects negative ttl at runtime", async () => {
+  it("rejects invalid ttl when applying the operator", () => {
     const store = new MemoryCacheStore();
-    const taskFn = staleWhileRevalidate<string, []>("key", store, {
-      ttl: -1,
-    })(async () => "data");
-
-    await expect(taskFn()).rejects.toThrow(
-      "staleWhileRevalidate ttl must be a non-negative finite number",
-    );
+    for (const ttl of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        staleWhileRevalidate<string>("key", store, { ttl })(async () => "data"),
+      ).toThrow(
+        "staleWhileRevalidate ttl must be a non-negative finite number",
+      );
+    }
   });
 
-  it("rejects infinite ttl at runtime", async () => {
+  it("rejects invalid staleTtl when applying the operator", () => {
     const store = new MemoryCacheStore();
-    const taskFn = staleWhileRevalidate<string, []>("key", store, {
-      ttl: Number.POSITIVE_INFINITY,
-    })(async () => "data");
-
-    await expect(taskFn()).rejects.toThrow(
-      "staleWhileRevalidate ttl must be a non-negative finite number",
-    );
+    for (const staleTtl of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        staleWhileRevalidate<string>("key", store, { ttl: 1, staleTtl })(
+          async () => "data",
+        ),
+      ).toThrow(
+        "staleWhileRevalidate staleTtl must be a non-negative finite number",
+      );
+    }
   });
 
-  it("rejects NaN ttl at runtime", async () => {
+  it("rejects invalid dedupe and error hooks when applying the operator", () => {
     const store = new MemoryCacheStore();
-    const taskFn = staleWhileRevalidate<string, []>("key", store, {
-      ttl: Number.NaN,
-    })(async () => "data");
-
-    await expect(taskFn()).rejects.toThrow(
-      "staleWhileRevalidate ttl must be a non-negative finite number",
-    );
-  });
-
-  it("rejects negative staleTtl at runtime", async () => {
-    const store = new MemoryCacheStore();
-    const taskFn = staleWhileRevalidate<string, []>("key", store, {
-      ttl: 1,
-      staleTtl: -1,
-    })(async () => "data");
-
-    await expect(taskFn()).rejects.toThrow(
-      "staleWhileRevalidate staleTtl must be a non-negative finite number",
-    );
-  });
-
-  it("rejects infinite staleTtl at runtime", async () => {
-    const store = new MemoryCacheStore();
-    const taskFn = staleWhileRevalidate<string, []>("key", store, {
-      ttl: 1,
-      staleTtl: Number.POSITIVE_INFINITY,
-    })(async () => "data");
-
-    await expect(taskFn()).rejects.toThrow(
-      "staleWhileRevalidate staleTtl must be a non-negative finite number",
-    );
+    expect(() =>
+      staleWhileRevalidate("key", store, {
+        ttl: 1,
+        dedupe: "yes" as unknown as boolean,
+      })(async () => "data"),
+    ).toThrow("staleWhileRevalidate dedupe must be a boolean");
+    expect(() =>
+      staleWhileRevalidate("key", store, {
+        ttl: 1,
+        onRevalidateError: "no" as unknown as () => void,
+      })(async () => "data"),
+    ).toThrow("staleWhileRevalidate onRevalidateError must be a function");
   });
 
   it("returns fresh data without revalidating", async () => {
@@ -310,6 +396,23 @@ describe("staleWhileRevalidate", () => {
     await expect(taskFn()).resolves.toBe("data");
     expect(calls).toBe(1);
     vi.useRealTimers();
+  });
+
+  it("resolves stale-while-revalidate keys from task arguments", async () => {
+    const store = new MemoryCacheStore();
+    let calls = 0;
+    const taskFn = staleWhileRevalidate<string, [string]>((id) => id, store, {
+      ttl: 100,
+      staleTtl: 100,
+    })(async (id) => {
+      calls += 1;
+      return `${id}-${calls}`;
+    });
+
+    await expect(taskFn("a")).resolves.toBe("a-1");
+    await expect(taskFn("b")).resolves.toBe("b-2");
+    await expect(taskFn("a")).resolves.toBe("a-1");
+    expect(calls).toBe(2);
   });
 
   it("returns stale data and revalidates in background", async () => {
@@ -409,6 +512,41 @@ describe("staleWhileRevalidate", () => {
     vi.useRealTimers();
   });
 
+  it("prevents older background refreshes from overwriting newer results", async () => {
+    const store = new MemoryCacheStore();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00.000Z"));
+    store.set("key", {
+      value: "cached",
+      updatedAt: Date.now() - 20,
+    });
+
+    const firstRun = createDeferred<string>();
+    const secondRun = createDeferred<string>();
+    const source = vi
+      .fn<() => Promise<string>>()
+      .mockReturnValueOnce(firstRun.promise)
+      .mockReturnValueOnce(secondRun.promise);
+    const taskFn = staleWhileRevalidate<string>("key", store, {
+      ttl: 10,
+      staleTtl: 30,
+      dedupe: false,
+    })(source);
+
+    await expect(taskFn()).resolves.toBe("cached");
+    await expect(taskFn()).resolves.toBe("cached");
+
+    secondRun.resolve("newer");
+    await secondRun.promise;
+    await Promise.resolve();
+    firstRun.resolve("older");
+    await firstRun.promise;
+    await Promise.resolve();
+
+    expect(store.get<string>("key")?.value).toBe("newer");
+    vi.useRealTimers();
+  });
+
   it("keeps stale value on background failure", async () => {
     const store = new MemoryCacheStore();
 
@@ -430,6 +568,37 @@ describe("staleWhileRevalidate", () => {
     await deferred.promise.catch(() => {});
     await Promise.resolve();
 
+    expect(store.get<string>("key")?.value).toBe("cached");
+    vi.useRealTimers();
+  });
+
+  it("reports background revalidation failures", async () => {
+    const store = new MemoryCacheStore();
+    const reported = createDeferred<void>();
+    const error = new Error("boom");
+    const onRevalidateError = vi.fn((received: unknown, key: unknown) => {
+      expect(received).toBe(error);
+      expect(key).toBe("key");
+      reported.resolve();
+    });
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00.000Z"));
+    store.set("key", {
+      value: "cached",
+      updatedAt: Date.now() - 20,
+    });
+    const taskFn = staleWhileRevalidate<string>("key", store, {
+      ttl: 10,
+      staleTtl: 30,
+      onRevalidateError,
+    })(async () => {
+      throw error;
+    });
+
+    await expect(taskFn()).resolves.toBe("cached");
+    await reported.promise;
+    expect(onRevalidateError).toHaveBeenCalledTimes(1);
     expect(store.get<string>("key")?.value).toBe("cached");
     vi.useRealTimers();
   });
