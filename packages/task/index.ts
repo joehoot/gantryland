@@ -1,16 +1,9 @@
-/** Reactive task state snapshot. */
+/** Immutable top-level snapshot of Task state. */
 export type TaskState<T> = {
   data: T | undefined;
   error: Error | undefined;
   isLoading: boolean;
   isStale: boolean;
-};
-
-type Listener<T> = (state: TaskState<T>) => void;
-type Unsubscribe = () => void;
-type ActiveRun = {
-  requestId: number;
-  reject: (reason: Error) => void;
 };
 
 /** Async function signature used by `Task.run()`. */
@@ -31,6 +24,13 @@ export class TaskDetachedError extends Error {
   }
 }
 
+type Listener<T> = (state: TaskState<T>) => void;
+type Unsubscribe = () => void;
+type ActiveRun = {
+  id: number;
+  reject: (reason: TaskDetachedError) => void;
+};
+
 const isAbortError = (err: unknown): boolean =>
   (err instanceof Error && err.name === "AbortError") ||
   (typeof err === "object" &&
@@ -38,87 +38,130 @@ const isAbortError = (err: unknown): boolean =>
     "name" in err &&
     (err as { name?: unknown }).name === "AbortError");
 
-const toError = (err: unknown): Error =>
-  err instanceof Error ? err : new Error(String(err));
+const toError = (err: unknown): Error => {
+  if (err instanceof Error) return err;
 
-const createDefaultTaskState = <T>(): TaskState<T> => ({
+  const message =
+    typeof err === "object" && err !== null && "message" in err
+      ? String((err as { message?: unknown }).message)
+      : String(err);
+  const error = new Error(message);
+  if (isAbortError(err)) error.name = "AbortError";
+  return error;
+};
+
+const createInitialState = <T>(): TaskState<T> => ({
   data: undefined,
   error: undefined,
   isLoading: false,
   isStale: true,
 });
 
-const toSnapshot = <T>(state: TaskState<T>): TaskState<T> =>
+const freezeState = <T>(state: TaskState<T>): TaskState<T> =>
   Object.freeze(state);
+
+const reportListenerError = (error: unknown): void => {
+  queueMicrotask(() => {
+    if (typeof globalThis.reportError === "function") {
+      globalThis.reportError(error);
+      return;
+    }
+    throw error;
+  });
+};
 
 /** Minimal async primitive with latest-run-wins state. */
 export class Task<T, Args extends unknown[] = []> {
-  private _state: TaskState<T> = toSnapshot(createDefaultTaskState<T>());
+  private state: TaskState<T> = freezeState(createInitialState<T>());
   private readonly listeners = new Set<Listener<T>>();
-  private requestId = 0;
+  private runId = 0;
   private activeRun: ActiveRun | null = null;
-  private readonly fn: TaskFn<T, Args>;
+  private readonly taskFn: TaskFn<T, Args>;
 
   /** Create a task from an async function. */
-  constructor(fn: TaskFn<T, Args>) {
-    this.fn = fn;
+  constructor(taskFn: TaskFn<T, Args>) {
+    this.taskFn = taskFn;
   }
 
-  private detachActiveRun(reason: TaskDetachedError): void {
-    if (!this.activeRun) return;
-    this.activeRun.reject(reason);
+  private detachActiveRun(): boolean {
+    const activeRun = this.activeRun;
+    if (!activeRun) return false;
+
     this.activeRun = null;
+    activeRun.reject(new TaskDetachedError());
+    return true;
   }
 
-  private setState(state: TaskState<T>): void {
-    this._state = toSnapshot(state);
-    this.notify();
+  private replaceState(state: TaskState<T>): void {
+    this.state = freezeState(state);
+    this.notifyListeners();
   }
 
-  private updateState(partial: Partial<TaskState<T>>): void {
-    this._state = toSnapshot({ ...this._state, ...partial });
-    this.notify();
+  private patchState(partial: Partial<TaskState<T>>): void {
+    this.state = freezeState({ ...this.state, ...partial });
+    this.notifyListeners();
   }
 
-  private notify() {
-    for (const listener of this.listeners) {
-      listener(this._state);
+  private notifyListener(listener: Listener<T>): void {
+    try {
+      listener(this.state);
+    } catch (error) {
+      reportListenerError(error);
     }
+  }
+
+  private notifyListeners(): void {
+    for (const listener of [...this.listeners]) {
+      this.notifyListener(listener);
+    }
+  }
+
+  /** Return the current state snapshot. */
+  getState(): TaskState<T> {
+    return this.state;
+  }
+
+  /** Subscribe to synchronous updates and receive the current state immediately. */
+  subscribe(listener: Listener<T>): Unsubscribe {
+    this.listeners.add(listener);
+    this.notifyListener(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
   }
 
   /** Run the task function and update state. */
   async run(...args: Args): Promise<T> {
-    const currentRequestId = ++this.requestId;
-    this.detachActiveRun(new TaskDetachedError());
+    const currentRunId = ++this.runId;
+    this.detachActiveRun();
 
-    this.updateState({ isLoading: true, isStale: false, error: undefined });
-
+    let rejectRun!: (reason: TaskDetachedError) => void;
     const detachmentPromise = new Promise<T>((_resolve, reject) => {
-      this.activeRun = {
-        requestId: currentRequestId,
-        reject,
-      };
+      rejectRun = reject;
     });
+    this.activeRun = {
+      id: currentRunId,
+      reject: rejectRun,
+    };
+
+    this.patchState({ isLoading: true, error: undefined });
 
     let executionPromise: Promise<T>;
     try {
-      executionPromise = Promise.resolve(this.fn(...args));
+      executionPromise = Promise.resolve(this.taskFn(...args));
     } catch (error) {
       executionPromise = Promise.reject(error);
     }
-    void executionPromise.catch(() => {
-      // Ignore late rejections from detached executions.
-    });
 
     try {
       const data = await Promise.race([executionPromise, detachmentPromise]);
-      if (currentRequestId !== this.requestId) {
+      if (currentRunId !== this.runId) {
         throw new TaskDetachedError();
       }
-      if (this.activeRun?.requestId === currentRequestId) {
+      if (this.activeRun?.id === currentRunId) {
         this.activeRun = null;
       }
-      this.setState({
+      this.replaceState({
         data,
         error: undefined,
         isLoading: false,
@@ -126,36 +169,24 @@ export class Task<T, Args extends unknown[] = []> {
       });
       return data;
     } catch (err) {
-      if (this.activeRun?.requestId === currentRequestId) {
+      if (this.activeRun?.id === currentRunId) {
         this.activeRun = null;
       }
-      if (currentRequestId !== this.requestId) {
+      if (currentRunId !== this.runId) {
         throw err instanceof TaskDetachedError ? err : new TaskDetachedError();
       }
-      if (isAbortError(err)) {
-        if (this._state.isLoading) {
-          this.updateState({ isLoading: false });
-        }
-        throw toError(err);
-      }
+
       const error = toError(err);
-      this.updateState({ error, isLoading: false });
+      if (isAbortError(error)) {
+        if (this.state.isLoading) {
+          this.patchState({ isLoading: false });
+        }
+        throw error;
+      }
+
+      this.patchState({ error, isLoading: false });
       throw error;
     }
-  }
-
-  /** Return the current immutable state snapshot. */
-  getState(): TaskState<T> {
-    return this._state;
-  }
-
-  /** Subscribe to state snapshots and receive the current snapshot immediately. */
-  subscribe(listener: Listener<T>): Unsubscribe {
-    this.listeners.add(listener);
-    listener(this._state);
-    return () => {
-      this.listeners.delete(listener);
-    };
   }
 
   /**
@@ -166,18 +197,18 @@ export class Task<T, Args extends unknown[] = []> {
    */
   detach(): void {
     if (!this.activeRun) return;
-    this.requestId += 1;
-    this.detachActiveRun(new TaskDetachedError());
-    if (this._state.isLoading) {
-      this.updateState({ isLoading: false });
+    this.runId += 1;
+    this.detachActiveRun();
+    if (this.state.isLoading) {
+      this.patchState({ isLoading: false });
     }
   }
 
   /** Set successful data immediately and detach any active run. */
   fulfill(data: T): T {
-    this.requestId += 1;
-    this.detachActiveRun(new TaskDetachedError());
-    this.setState({
+    this.runId += 1;
+    this.detachActiveRun();
+    this.replaceState({
       data,
       error: undefined,
       isLoading: false,
@@ -186,14 +217,14 @@ export class Task<T, Args extends unknown[] = []> {
     return data;
   }
 
-  /** Reset to the initial stale/idle state and detach any active run. */
+  /** Reset state and detach any active run. */
   reset(): void {
-    this.requestId += 1;
-    this.detachActiveRun(new TaskDetachedError());
-    this.setState(createDefaultTaskState<T>());
+    this.runId += 1;
+    this.detachActiveRun();
+    this.replaceState(createInitialState<T>());
   }
 
-  /** Compose this task function with operators and return a new task. */
+  /** Compose up to five operators into an independent Task. */
   pipe(): Task<T, Args>;
   pipe<A>(operator1: TaskOperator<T, A, Args>): Task<A, Args>;
   pipe<A, B>(
@@ -219,7 +250,7 @@ export class Task<T, Args extends unknown[] = []> {
     operator5: TaskOperator<D, E, Args>,
   ): Task<E, Args>;
   pipe(...operators: Array<TaskOperator<any, any, Args>>): Task<any, Args> {
-    let taskFn: TaskFn<any, Args> = this.fn as TaskFn<any, Args>;
+    let taskFn: TaskFn<any, Args> = this.taskFn as TaskFn<any, Args>;
     for (const operator of operators) {
       taskFn = operator(taskFn);
     }

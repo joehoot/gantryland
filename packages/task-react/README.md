@@ -95,7 +95,7 @@ type UseTaskResult<T, Args extends unknown[] = []> = TaskState<T> & {
 | `data` | `T \| undefined` | Latest successful value. |
 | `error` | `Error \| undefined` | Latest execution error; detachment and aborts are excluded. |
 | `isLoading` | `boolean` | `true` while `run` is in flight. |
-| `isStale` | `boolean` | `true` before first successful resolve or after reset. |
+| `isStale` | `boolean` | `true` until the first successful resolve or `fulfill()`, and after reset. |
 | `run` | `(...args: Args) => Promise<T>` | Runs the task and mirrors `Task.run` behavior. |
 | `fulfill` | `(data: T) => T` | Sets success state immediately. |
 | `detach` | `() => void` | Detaches the active run without interrupting its execution. |
@@ -152,5 +152,6 @@ function Example({ task }: { task: TaskLike<{ id: string }> }) {
 - Hooks use `useSyncExternalStore` for React 18+ subscription correctness.
 - Hooks add no retry, cache, dedupe, or scheduling behavior.
 - `run` rejection semantics exactly match `Task.run`.
+- Task snapshots are shallowly frozen, and listener failures cannot alter Task transitions.
 - Pass a stable `Task` instance to avoid unnecessary resubscriptions.
 - A module-level singleton `Task` is shared state across all consumers.

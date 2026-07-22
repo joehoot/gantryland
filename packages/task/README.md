@@ -27,7 +27,7 @@ await userTask.run("42");
 | Export | Kind | What it does |
 | --- | --- | --- |
 | `Task` | Class | Provides reactive async state with latest-run-wins behavior. |
-| `TaskDetachedError` | Error class | Identifies a run detached from its still-running execution. |
+| `TaskDetachedError` | Error class | Identifies a run detached from its underlying execution. |
 | `TaskFn` | Type | Represents the async function signature used by `Task.run`. |
 | `TaskState` | Type | Represents the task state snapshot shape. |
 | `TaskOperator` | Type | Represents a function wrapper used by `task.pipe(...)`. |
@@ -43,12 +43,12 @@ new Task<T, Args extends unknown[] = []>(fn: TaskFn<T, Args>)
 | Member | Signature | Description |
 | --- | --- | --- |
 | `getState` | `() => TaskState<T>` | Returns the current state snapshot. |
-| `subscribe` | `(listener: (state: TaskState<T>) => void) => () => void` | Subscribes to state updates and emits the current state immediately. |
+| `subscribe` | `(listener: (state: TaskState<T>) => void) => () => void` | Subscribes to synchronous state updates and emits the current state immediately. |
 | `run` | `(...args: Args) => Promise<T>` | Runs the task function and updates state. Rejects on failure or detachment. |
 | `fulfill` | `(data: T) => T` | Sets success state immediately and returns `data`. |
 | `detach` | `() => void` | Detaches the active run without interrupting its underlying execution. |
 | `reset` | `() => void` | Resets to the initial stale idle state. |
-| `pipe` | Overloaded `pipe(...operators)` returning a typed `Task` chain | Returns a new task composed from this task function. |
+| `pipe` | Overloaded `pipe(...operators)` returning a typed `Task` chain | Returns a new task composed from up to five operators. |
 
 ### `TaskFn`
 
@@ -74,6 +74,16 @@ type TaskState<T> = {
   isStale: boolean;
 };
 ```
+
+| Property | Meaning |
+| --- | --- |
+| `data` | Latest successful or fulfilled value. A failed, aborted, or detached run preserves it. |
+| `error` | Latest execution failure. Starting a run clears it; aborts and detachment do not populate it. |
+| `isLoading` | `true` while Task owns an active run. |
+| `isStale` | `true` until the first success or `fulfill()`, and again after `reset()`. |
+
+Snapshots are shallowly frozen. Their top-level fields cannot be reassigned, but
+objects referenced by `data` or `error` are not recursively frozen.
 
 ### `TaskDetachedError`
 
@@ -139,7 +149,12 @@ const controller = new AbortController();
 const run = downloadTask.run("/report.pdf", controller.signal);
 
 controller.abort();
-await run;
+
+try {
+  await run;
+} catch (error) {
+  if (!(error instanceof Error && error.name === "AbortError")) throw error;
+}
 ```
 
 ### Example: Derive a Piped Task
@@ -159,12 +174,14 @@ const hardenedTask = baseTask.pipe(
 
 ## Runtime Semantics
 
-- Starting `run(...args)` clears `error`, sets `isLoading: true`, and sets `isStale: false`.
+- Starting `run(...args)` clears `error`, sets `isLoading: true`, and preserves `isStale`.
 - If a later `run` starts before an earlier one settles, the earlier run is detached.
 - Detached runs reject with `TaskDetachedError` and do not write `error` to state.
 - Detachment does not interrupt the underlying task function; its eventual outcome is ignored.
 - An `AbortError` from the task function is treated as an application-controlled abort and does not write `error` to state.
 - Failed runs keep previous `data`, normalize non-`Error` throws, and write `error`.
 - `fulfill`, `detach`, and `reset` detach any active run.
-- `getState` and `subscribe` expose immutable snapshots, not mutable internal state references.
-- `pipe` never mutates the source task; it always returns a new `Task` instance.
+- `getState` and `subscribe` expose shallowly frozen snapshots, not mutable internal state objects.
+- Subscribers run synchronously from a stable snapshot of the listener set.
+- Subscriber failures are reported asynchronously and never alter Task state or run results.
+- `pipe` accepts up to five operators, never mutates the source, and returns an independent `Task`.

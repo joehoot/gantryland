@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Task, TaskDetachedError } from "../index";
 
 const createDeferred = <T>() => {
@@ -17,6 +17,10 @@ const createDeferred = <T>() => {
 
 const createAbortError = () =>
   Object.assign(new Error("Aborted"), { name: "AbortError" });
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("Task", () => {
   it("starts stale and idle", () => {
@@ -58,6 +62,72 @@ describe("Task", () => {
     });
 
     unsub();
+  });
+
+  it("isolates listener errors and continues notifying other listeners", async () => {
+    const listenerError = new Error("listener failed");
+    const reportError = vi.fn();
+    vi.stubGlobal("reportError", reportError);
+    const task = new Task(async () => "ok");
+    const states: Array<ReturnType<typeof task.getState>> = [];
+
+    task.subscribe((state) => {
+      if (state.isLoading) throw listenerError;
+    });
+    task.subscribe((state) => {
+      states.push(state);
+    });
+
+    await expect(task.run()).resolves.toBe("ok");
+    await Promise.resolve();
+
+    expect(reportError).toHaveBeenCalledOnce();
+    expect(reportError).toHaveBeenCalledWith(listenerError);
+    expect(states).toHaveLength(3);
+    expect(task.getState().data).toBe("ok");
+  });
+
+  it("rethrows listener errors asynchronously when reportError is unavailable", () => {
+    const listenerError = new Error("listener failed");
+    const microtasks: Array<() => void> = [];
+    vi.stubGlobal("reportError", undefined);
+    vi.stubGlobal("queueMicrotask", (callback: () => void) => {
+      microtasks.push(callback);
+    });
+    const task = new Task(async () => "ok");
+
+    task.subscribe(() => {
+      throw listenerError;
+    });
+
+    expect(microtasks).toHaveLength(1);
+    expect(() => microtasks[0]?.()).toThrow(listenerError);
+  });
+
+  it("notifies a listener added during an update exactly once per state", async () => {
+    const deferred = createDeferred<string>();
+    const task = new Task(() => deferred.promise);
+    const nestedStates: Array<ReturnType<typeof task.getState>> = [];
+    let subscribed = false;
+
+    task.subscribe((state) => {
+      if (state.isLoading && !subscribed) {
+        subscribed = true;
+        task.subscribe((nestedState) => {
+          nestedStates.push(nestedState);
+        });
+      }
+    });
+
+    const runPromise = task.run();
+    expect(nestedStates).toHaveLength(1);
+
+    deferred.resolve("ok");
+    await runPromise;
+
+    expect(nestedStates).toHaveLength(2);
+    expect(nestedStates[0]?.isLoading).toBe(true);
+    expect(nestedStates[1]?.data).toBe("ok");
   });
 
   it("forwards run args to the task function", async () => {
@@ -202,6 +272,7 @@ describe("Task", () => {
 
     await expect(runPromise).rejects.toBeInstanceOf(TaskDetachedError);
     expect(task.getState().isLoading).toBe(false);
+    expect(task.getState().isStale).toBe(true);
     expect(task.getState().error).toBe(undefined);
 
     deferred.resolve("detached result");
@@ -209,6 +280,132 @@ describe("Task", () => {
 
     expect(executionCompleted).toBe(true);
     expect(task.getState().data).toBe(undefined);
+  });
+
+  it("allows a loading subscriber to detach the run it observes", async () => {
+    const deferred = createDeferred<string>();
+    const task = new Task(() => deferred.promise);
+    let detached = false;
+
+    task.subscribe((state) => {
+      if (state.isLoading && !detached) {
+        detached = true;
+        task.detach();
+      }
+    });
+
+    const runPromise = task.run();
+
+    await expect(runPromise).rejects.toBeInstanceOf(TaskDetachedError);
+    expect(task.getState().isLoading).toBe(false);
+    expect(task.getState().isStale).toBe(true);
+
+    deferred.resolve("detached result");
+    await deferred.promise;
+    await Promise.resolve();
+
+    expect(task.getState().data).toBe(undefined);
+  });
+
+  it("detaches an immediately resolved execution from a loading subscriber", async () => {
+    const task = new Task(async () => "immediate result");
+    let detached = false;
+
+    task.subscribe((state) => {
+      if (state.isLoading && !detached) {
+        detached = true;
+        task.detach();
+      }
+    });
+
+    await expect(task.run()).rejects.toBeInstanceOf(TaskDetachedError);
+    expect(task.getState()).toEqual({
+      data: undefined,
+      error: undefined,
+      isLoading: false,
+      isStale: true,
+    });
+  });
+
+  it("allows a loading subscriber to fulfill the run it observes", async () => {
+    const deferred = createDeferred<string>();
+    const task = new Task(() => deferred.promise);
+    let fulfilled = false;
+
+    task.subscribe((state) => {
+      if (state.isLoading && !fulfilled) {
+        fulfilled = true;
+        task.fulfill("manual");
+      }
+    });
+
+    const runPromise = task.run();
+
+    await expect(runPromise).rejects.toBeInstanceOf(TaskDetachedError);
+    expect(task.getState()).toEqual({
+      data: "manual",
+      error: undefined,
+      isLoading: false,
+      isStale: false,
+    });
+
+    deferred.resolve("ignored");
+    await deferred.promise;
+  });
+
+  it("allows a loading subscriber to reset the run it observes", async () => {
+    const deferred = createDeferred<string>();
+    const task = new Task(() => deferred.promise);
+    let reset = false;
+
+    task.subscribe((state) => {
+      if (state.isLoading && !reset) {
+        reset = true;
+        task.reset();
+      }
+    });
+
+    const runPromise = task.run();
+
+    await expect(runPromise).rejects.toBeInstanceOf(TaskDetachedError);
+    expect(task.getState()).toEqual({
+      data: undefined,
+      error: undefined,
+      isLoading: false,
+      isStale: true,
+    });
+
+    deferred.resolve("ignored");
+    await deferred.promise;
+  });
+
+  it("keeps the latest run when a loading subscriber starts another run", async () => {
+    const deferreds = new Map<
+      string,
+      ReturnType<typeof createDeferred<string>>
+    >();
+    const task = new Task<string, [string]>((label) => {
+      const deferred = createDeferred<string>();
+      deferreds.set(label, deferred);
+      return deferred.promise;
+    });
+    let reentered = false;
+    let latestRun: Promise<string> | undefined;
+
+    task.subscribe((state) => {
+      if (state.isLoading && !reentered) {
+        reentered = true;
+        latestRun = task.run("latest");
+      }
+    });
+
+    const firstRun = task.run("first");
+    deferreds.get("first")?.resolve("first result");
+    deferreds.get("latest")?.resolve("latest result");
+
+    await expect(firstRun).rejects.toBeInstanceOf(TaskDetachedError);
+    await expect(latestRun).resolves.toBe("latest result");
+    expect(task.getState().data).toBe("latest result");
   });
 
   it("detach always targets the latest active run", async () => {
@@ -239,7 +436,7 @@ describe("Task", () => {
     expect(task.getState().isLoading).toBe(false);
   });
 
-  it("treats AbortError as cancellation and does not set error", async () => {
+  it("treats AbortError as an abort and does not set error", async () => {
     const task = new Task(async () => {
       throw createAbortError();
     });
@@ -247,6 +444,21 @@ describe("Task", () => {
     await expect(task.run()).rejects.toMatchObject({ name: "AbortError" });
     expect(task.getState().error).toBe(undefined);
     expect(task.getState().isLoading).toBe(false);
+    expect(task.getState().isStale).toBe(true);
+  });
+
+  it("preserves structural AbortError identity and message", async () => {
+    const task = new Task(async () => {
+      throw { name: "AbortError", message: "external abort" };
+    });
+
+    await expect(task.run()).rejects.toMatchObject({
+      name: "AbortError",
+      message: "external abort",
+    });
+    expect(task.getState().error).toBe(undefined);
+    expect(task.getState().isLoading).toBe(false);
+    expect(task.getState().isStale).toBe(true);
   });
 
   it("uses the latest run when multiple runs overlap", async () => {
@@ -350,14 +562,33 @@ describe("Task", () => {
     });
   });
 
-  it("marks isStale false when run starts", async () => {
+  it("remains stale until the first successful result", async () => {
     const deferred = createDeferred<string>();
     const task = new Task(() => deferred.promise);
 
     const runPromise = task.run();
-    expect(task.getState().isStale).toBe(false);
+    expect(task.getState().isStale).toBe(true);
     deferred.resolve("value");
     await runPromise;
+    expect(task.getState().isStale).toBe(false);
+  });
+
+  it("preserves fresh state while refreshing and after refresh failure", async () => {
+    const deferred = createDeferred<string>();
+    let call = 0;
+    const task = new Task(async () => {
+      call += 1;
+      if (call === 1) return "initial";
+      return deferred.promise;
+    });
+
+    await task.run();
+    const refreshPromise = task.run();
+
+    expect(task.getState().isStale).toBe(false);
+    deferred.reject(new Error("refresh failed"));
+    await expect(refreshPromise).rejects.toThrow("refresh failed");
+    expect(task.getState().isStale).toBe(false);
   });
 
   it("does not allow older failures to overwrite newer success", async () => {
@@ -399,6 +630,18 @@ describe("Task", () => {
 
     await expect(task.run()).resolves.toBe("value");
     expect(task.getState().data).toBe("value");
+  });
+
+  it("freezes snapshots shallowly without freezing data", () => {
+    const data = { count: 1 };
+    const task = new Task(async () => data);
+
+    task.fulfill(data);
+    data.count = 2;
+
+    expect(Object.isFrozen(task.getState())).toBe(true);
+    expect(Object.isFrozen(task.getState().data)).toBe(false);
+    expect(task.getState().data?.count).toBe(2);
   });
 
   it("subscriber snapshots cannot mutate internal state", async () => {

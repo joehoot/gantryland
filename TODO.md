@@ -8,7 +8,7 @@
 ## P0 - Contract Correctness
 
 - [x] Update `packages/task/index.ts` overlap/detach semantics so active-run control is unambiguous for v0.5.0.
-- [ ] Finalize and enforce state exposure model in `packages/task/index.ts` (explicit snapshot/immutability semantics).
+- [x] Finalize and enforce state exposure model in `packages/task/index.ts` (explicit snapshot/immutability semantics).
 - [ ] Normalize numeric option handling in `packages/task-combinators/index.ts` for finite, non-negative values (`retry`, `retryWhen`, `backoff`, `queue`).
 - [ ] Align timing validation in `packages/task-cache/index.ts` across all entry points (`ttl`, `staleTtl`) with explicit runtime constraints.
 
@@ -21,10 +21,10 @@
 
 ## P2 - Docs And JSDoc Alignment
 
-- [ ] Update `packages/task/README.md` and JSDoc in `packages/task/index.ts` to reflect finalized v0.5.0 semantics.
+- [x] Update `packages/task/README.md` and JSDoc in `packages/task/index.ts` to reflect finalized v0.5.0 semantics.
 - [ ] Update `packages/task-combinators/README.md` to document numeric-option and scheduler argument semantics precisely.
 - [ ] Update `packages/task-cache/README.md` to document timing validation and stale-window boundary semantics.
-- [ ] Update `packages/task-react/README.md` to use effect/event-driven examples and remove render-phase side effects.
+- [x] Update `packages/task-react/README.md` to use effect/event-driven examples and remove render-phase side effects.
 
 ## P3 - Release Metadata
 
@@ -37,9 +37,9 @@
 
 ## P4 - Release Gate Validation
 
-- [ ] Run `npm run lint`.
-- [ ] Run `npm run format:check`.
-- [ ] Run `npm run typecheck`.
-- [ ] Run `npm run test`.
-- [ ] Run `npm run build`.
-- [ ] Produce final release-readiness report (issues found, files changed, command results).
+- [x] Run `npm run lint`.
+- [x] Run `npm run format:check`.
+- [x] Run `npm run typecheck`.
+- [x] Run `npm run test`.
+- [x] Run `npm run build`.
+- [x] Produce final release-readiness report (issues found, files changed, command results).
