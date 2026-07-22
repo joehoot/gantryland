@@ -26,9 +26,15 @@ const userTask = baseUserTask.pipe((taskFn) => async (id: string) => {
 export function UserPanel({ id }: { id: string }) {
   const { data, error, isLoading, run } = useTask(userTask);
 
+  const loadUser = () => {
+    void run(id).catch(() => {
+      // The Task state exposes this failure through `error`.
+    });
+  };
+
   return (
     <section>
-      <button disabled={isLoading} onClick={() => run(id)} type="button">
+      <button disabled={isLoading} onClick={loadUser} type="button">
         Load user
       </button>
       {isLoading && <p>Loading...</p>}
@@ -43,9 +49,11 @@ export function UserPanel({ id }: { id: string }) {
 
 | Export | Kind | What it does |
 | --- | --- | --- |
-| `useTaskState` | Hook | Returns the latest `TaskState` from a subscribed `TaskLike`. |
+| `useTaskState` | Hook | Returns the latest `TaskState` from a subscribed `TaskStateSource`. |
 | `useTask` | Hook | Returns `TaskState` plus imperative task controls. |
-| `TaskLike` | Type | Represents the structural task contract accepted by hooks. |
+| `TaskStateSource` | Type | Represents the read-only subscription contract accepted by `useTaskState`. |
+| `TaskLike` | Type | Represents the structural task contract accepted by `useTask`. |
+| `TaskSubscriptionOptions` | Type | Represents server-snapshot options accepted by both hooks. |
 | `UseTaskResult` | Type | Represents the return shape of `useTask`. |
 
 ## API Reference
@@ -53,31 +61,60 @@ export function UserPanel({ id }: { id: string }) {
 ### `useTaskState`
 
 ```typescript
-useTaskState<T, Args extends unknown[] = []>(task: TaskLike<T, Args>): TaskState<T>
+useTaskState<T>(
+  task: TaskStateSource<T>,
+  options?: TaskSubscriptionOptions<T>,
+): TaskState<T>
 ```
 
-Returns the latest `TaskState` snapshot from a subscribed `TaskLike`.
+Returns the latest `TaskState` snapshot from a subscribed read-only source.
 
 ### `useTask`
 
 ```typescript
-useTask<T, Args extends unknown[] = []>(task: TaskLike<T, Args>): UseTaskResult<T, Args>
+useTask<T, Args extends unknown[] = []>(
+  task: TaskLike<T, Args>,
+  options?: TaskSubscriptionOptions<T>,
+): UseTaskResult<T, Args>
 ```
 
-Returns `TaskState` plus imperative task controls for component usage.
+Returns `TaskState` plus stable imperative controls. The result object remains
+referentially stable while the state and Task instance are unchanged.
+
+### `TaskStateSource`
+
+```typescript
+type TaskStateSource<T> = {
+  getState: () => TaskState<T>;
+  subscribe: (listener: (state: TaskState<T>) => void) => () => void;
+};
+```
+
+`getState()` must return the same snapshot object until state actually changes.
+`subscribe()` must return an unsubscribe function.
 
 ### `TaskLike`
 
 ```typescript
-type TaskLike<T, Args extends unknown[] = []> = {
-  getState: () => TaskState<T>;
-  subscribe: (listener: (state: TaskState<T>) => void) => () => void;
+type TaskLike<T, Args extends unknown[] = []> = TaskStateSource<T> & {
   run: (...args: Args) => Promise<T>;
   fulfill: (data: T) => T;
   detach: () => void;
   reset: () => void;
 };
 ```
+
+### `TaskSubscriptionOptions`
+
+```typescript
+type TaskSubscriptionOptions<T> = {
+  getServerSnapshot?: () => TaskState<T>;
+};
+```
+
+`getServerSnapshot` provides the snapshot used during server rendering and
+hydration. It defaults to `task.getState`. Its server result must match the
+initial client snapshot to avoid a hydration mismatch.
 
 ### `UseTaskResult`
 
@@ -109,7 +146,11 @@ type UseTaskResult<T, Args extends unknown[] = []> = TaskState<T> & {
 function RefreshButton({ task }: { task: TaskLike<number> }) {
   const { data, isLoading, run } = useTask(task);
   return (
-    <button disabled={isLoading} onClick={() => void run()} type="button">
+    <button
+      disabled={isLoading}
+      onClick={() => void run().catch(() => {})}
+      type="button"
+    >
       Total: {data ?? "-"}
     </button>
   );
@@ -119,7 +160,7 @@ function RefreshButton({ task }: { task: TaskLike<number> }) {
 ### Example: Read-Only State Subscription
 
 ```typescript
-function TaskStatus({ task }: { task: TaskLike<unknown> }) {
+function TaskStatus({ task }: { task: TaskStateSource<unknown> }) {
   const { isLoading, error } = useTaskState(task);
   if (isLoading) return <p>Loading...</p>;
   if (error) return <p>{error.message}</p>;
@@ -137,7 +178,7 @@ function Example({ task }: { task: TaskLike<{ id: string }> }) {
 
   useEffect(() => {
     fulfill({ id: "local" });
-    void run();
+    void run().catch(() => {});
     return () => {
       reset();
     };
@@ -150,8 +191,21 @@ function Example({ task }: { task: TaskLike<{ id: string }> }) {
 ## Runtime Semantics
 
 - Hooks use `useSyncExternalStore` for React 18+ subscription correctness.
+- `useTaskState` requires only the read-only `TaskStateSource` contract.
 - Hooks add no retry, cache, dedupe, or scheduling behavior.
 - `run` rejection semantics exactly match `Task.run`.
-- Task snapshots are shallowly frozen, and listener failures cannot alter Task transitions.
-- Pass a stable `Task` instance to avoid unnecessary resubscriptions.
+- `run` always returns a promise, including for structural `TaskLike`
+  implementations that throw synchronously. Callers must still handle that
+  rejecting promise even when rendering the Task's `error` state.
+- Task snapshots are shallowly frozen, and listener failures cannot alter Task
+  transitions.
+- Hook results and bound controls remain referentially stable until their Task
+  or state snapshot changes.
+- Switching the Task instance unsubscribes the old source and binds controls to
+  the new one.
+- Unmounting unsubscribes React but does not call `detach()` or `reset()`. This
+  avoids changing shared Tasks on behalf of other consumers.
+- Pass a stable `Task` instance to avoid losing state and resubscribing on every
+  render. Use a module-level instance or create component-owned Tasks with
+  `useMemo`/`useState`.
 - A module-level singleton `Task` is shared state across all consumers.
