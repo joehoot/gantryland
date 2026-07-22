@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Task } from "../index";
+import { Task, TaskDetachedError } from "../index";
 
 const createDeferred = <T>() => {
   let resolve: (value: T) => void = (_value) => {
@@ -188,18 +188,30 @@ describe("Task", () => {
     await runPromise;
   });
 
-  it("cancel rejects in-flight run and clears loading", async () => {
-    const task = new Task(() => new Promise<string>(() => {}));
+  it("detach rejects the active run, clears loading, and leaves its execution running", async () => {
+    const deferred = createDeferred<string>();
+    let executionCompleted = false;
+    const executionPromise = deferred.promise.then((value) => {
+      executionCompleted = true;
+      return value;
+    });
+    const task = new Task(() => executionPromise);
 
     const runPromise = task.run();
-    task.cancel();
+    task.detach();
 
-    await expect(runPromise).rejects.toMatchObject({ name: "AbortError" });
+    await expect(runPromise).rejects.toBeInstanceOf(TaskDetachedError);
     expect(task.getState().isLoading).toBe(false);
     expect(task.getState().error).toBe(undefined);
+
+    deferred.resolve("detached result");
+    await executionPromise;
+
+    expect(executionCompleted).toBe(true);
+    expect(task.getState().data).toBe(undefined);
   });
 
-  it("cancel always targets the latest in-flight run", async () => {
+  it("detach always targets the latest active run", async () => {
     const first = createDeferred<string>();
     const second = createDeferred<string>();
     const calls: Array<ReturnType<typeof createDeferred<string>>> = [
@@ -220,10 +232,10 @@ describe("Task", () => {
     await Promise.resolve();
 
     const secondRun = task.run();
-    await expect(firstRun).rejects.toMatchObject({ name: "AbortError" });
+    await expect(firstRun).rejects.toBeInstanceOf(TaskDetachedError);
 
-    task.cancel();
-    await expect(secondRun).rejects.toMatchObject({ name: "AbortError" });
+    task.detach();
+    await expect(secondRun).rejects.toBeInstanceOf(TaskDetachedError);
     expect(task.getState().isLoading).toBe(false);
   });
 
@@ -252,7 +264,7 @@ describe("Task", () => {
     deferreds[0].resolve("first");
     deferreds[1].resolve("second");
 
-    await expect(firstRun).rejects.toMatchObject({ name: "AbortError" });
+    await expect(firstRun).rejects.toBeInstanceOf(TaskDetachedError);
     await expect(secondRun).resolves.toBe("second");
     expect(task.getState().data).toBe("second");
   });
@@ -270,9 +282,9 @@ describe("Task", () => {
     });
   });
 
-  it("cancel is a no-op when idle", () => {
+  it("detach is a no-op when idle", () => {
     const task = new Task(async () => "data");
-    task.cancel();
+    task.detach();
     expect(task.getState()).toEqual({
       data: undefined,
       error: undefined,
@@ -308,13 +320,13 @@ describe("Task", () => {
     expect(task.getState().data).toBe("recovered");
   });
 
-  it("fulfill cancels in-flight run and keeps fulfilled data", async () => {
+  it("fulfill detaches the active run and keeps fulfilled data", async () => {
     const task = new Task(() => new Promise<string>(() => {}));
 
     const runPromise = task.run();
     task.fulfill("manual");
 
-    await expect(runPromise).rejects.toMatchObject({ name: "AbortError" });
+    await expect(runPromise).rejects.toBeInstanceOf(TaskDetachedError);
     expect(task.getState()).toEqual({
       data: "manual",
       error: undefined,
@@ -323,13 +335,13 @@ describe("Task", () => {
     });
   });
 
-  it("reset cancels in-flight run and restores stale state", async () => {
+  it("reset detaches the active run and restores stale state", async () => {
     const task = new Task(() => new Promise<string>(() => {}));
 
     const runPromise = task.run();
     task.reset();
 
-    await expect(runPromise).rejects.toMatchObject({ name: "AbortError" });
+    await expect(runPromise).rejects.toBeInstanceOf(TaskDetachedError);
     expect(task.getState()).toEqual({
       data: undefined,
       error: undefined,
@@ -364,7 +376,7 @@ describe("Task", () => {
     deferreds[0].reject(new Error("older"));
 
     await expect(secondRun).resolves.toBe("second");
-    await expect(firstRun).rejects.toMatchObject({ name: "AbortError" });
+    await expect(firstRun).rejects.toBeInstanceOf(TaskDetachedError);
 
     expect(task.getState().data).toBe("second");
     expect(task.getState().error).toBe(undefined);

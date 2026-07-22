@@ -8,7 +8,7 @@ export type TaskState<T> = {
 
 type Listener<T> = (state: TaskState<T>) => void;
 type Unsubscribe = () => void;
-type InFlightRun = {
+type ActiveRun = {
   requestId: number;
   reject: (reason: Error) => void;
 };
@@ -23,6 +23,14 @@ export type TaskOperator<In, Out, Args extends unknown[] = []> = (
   taskFn: TaskFn<In, Args>,
 ) => TaskFn<Out, Args>;
 
+/** Error returned when a Task run is detached from its execution. */
+export class TaskDetachedError extends Error {
+  constructor(message = "Task run detached") {
+    super(message);
+    this.name = "TaskDetachedError";
+  }
+}
+
 const isAbortError = (err: unknown): boolean =>
   (err instanceof Error && err.name === "AbortError") ||
   (typeof err === "object" &&
@@ -32,12 +40,6 @@ const isAbortError = (err: unknown): boolean =>
 
 const toError = (err: unknown): Error =>
   err instanceof Error ? err : new Error(String(err));
-
-const createAbortError = (): Error => {
-  const error = new Error("Aborted");
-  error.name = "AbortError";
-  return error;
-};
 
 const createDefaultTaskState = <T>(): TaskState<T> => ({
   data: undefined,
@@ -54,7 +56,7 @@ export class Task<T, Args extends unknown[] = []> {
   private _state: TaskState<T> = toSnapshot(createDefaultTaskState<T>());
   private readonly listeners = new Set<Listener<T>>();
   private requestId = 0;
-  private inFlight: InFlightRun | null = null;
+  private activeRun: ActiveRun | null = null;
   private readonly fn: TaskFn<T, Args>;
 
   /** Create a task from an async function. */
@@ -62,10 +64,10 @@ export class Task<T, Args extends unknown[] = []> {
     this.fn = fn;
   }
 
-  private cancelInFlight(reason: Error): void {
-    if (!this.inFlight) return;
-    this.inFlight.reject(reason);
-    this.inFlight = null;
+  private detachActiveRun(reason: TaskDetachedError): void {
+    if (!this.activeRun) return;
+    this.activeRun.reject(reason);
+    this.activeRun = null;
   }
 
   private setState(state: TaskState<T>): void {
@@ -87,12 +89,12 @@ export class Task<T, Args extends unknown[] = []> {
   /** Run the task function and update state. */
   async run(...args: Args): Promise<T> {
     const currentRequestId = ++this.requestId;
-    this.cancelInFlight(createAbortError());
+    this.detachActiveRun(new TaskDetachedError());
 
     this.updateState({ isLoading: true, isStale: false, error: undefined });
 
-    const cancelPromise = new Promise<T>((_resolve, reject) => {
-      this.inFlight = {
+    const detachmentPromise = new Promise<T>((_resolve, reject) => {
+      this.activeRun = {
         requestId: currentRequestId,
         reject,
       };
@@ -105,16 +107,16 @@ export class Task<T, Args extends unknown[] = []> {
       executionPromise = Promise.reject(error);
     }
     void executionPromise.catch(() => {
-      // Ignore late rejections from superseded runs.
+      // Ignore late rejections from detached executions.
     });
 
     try {
-      const data = await Promise.race([executionPromise, cancelPromise]);
+      const data = await Promise.race([executionPromise, detachmentPromise]);
       if (currentRequestId !== this.requestId) {
-        throw createAbortError();
+        throw new TaskDetachedError();
       }
-      if (this.inFlight?.requestId === currentRequestId) {
-        this.inFlight = null;
+      if (this.activeRun?.requestId === currentRequestId) {
+        this.activeRun = null;
       }
       this.setState({
         data,
@@ -124,11 +126,11 @@ export class Task<T, Args extends unknown[] = []> {
       });
       return data;
     } catch (err) {
-      if (this.inFlight?.requestId === currentRequestId) {
-        this.inFlight = null;
+      if (this.activeRun?.requestId === currentRequestId) {
+        this.activeRun = null;
       }
       if (currentRequestId !== this.requestId) {
-        throw createAbortError();
+        throw err instanceof TaskDetachedError ? err : new TaskDetachedError();
       }
       if (isAbortError(err)) {
         if (this._state.isLoading) {
@@ -156,20 +158,25 @@ export class Task<T, Args extends unknown[] = []> {
     };
   }
 
-  /** Cancel the in-flight run, if any. */
-  cancel(): void {
-    if (!this.inFlight) return;
+  /**
+   * Detach the active run from its execution.
+   *
+   * The run rejects with `TaskDetachedError`. The underlying task function is
+   * not interrupted, and its eventual outcome is ignored.
+   */
+  detach(): void {
+    if (!this.activeRun) return;
     this.requestId += 1;
-    this.cancelInFlight(createAbortError());
+    this.detachActiveRun(new TaskDetachedError());
     if (this._state.isLoading) {
       this.updateState({ isLoading: false });
     }
   }
 
-  /** Set successful data immediately and cancel any in-flight run. */
+  /** Set successful data immediately and detach any active run. */
   fulfill(data: T): T {
     this.requestId += 1;
-    this.cancelInFlight(createAbortError());
+    this.detachActiveRun(new TaskDetachedError());
     this.setState({
       data,
       error: undefined,
@@ -179,10 +186,10 @@ export class Task<T, Args extends unknown[] = []> {
     return data;
   }
 
-  /** Reset to the initial stale/idle state and cancel any in-flight run. */
+  /** Reset to the initial stale/idle state and detach any active run. */
   reset(): void {
     this.requestId += 1;
-    this.cancelInFlight(createAbortError());
+    this.detachActiveRun(new TaskDetachedError());
     this.setState(createDefaultTaskState<T>());
   }
 

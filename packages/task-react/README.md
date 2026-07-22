@@ -74,7 +74,7 @@ type TaskLike<T, Args extends unknown[] = []> = {
   subscribe: (listener: (state: TaskState<T>) => void) => () => void;
   run: (...args: Args) => Promise<T>;
   fulfill: (data: T) => T;
-  cancel: () => void;
+  detach: () => void;
   reset: () => void;
 };
 ```
@@ -85,7 +85,7 @@ type TaskLike<T, Args extends unknown[] = []> = {
 type UseTaskResult<T, Args extends unknown[] = []> = TaskState<T> & {
   run: (...args: Args) => Promise<T>;
   fulfill: (data: T) => T;
-  cancel: () => void;
+  detach: () => void;
   reset: () => void;
 };
 ```
@@ -93,12 +93,12 @@ type UseTaskResult<T, Args extends unknown[] = []> = TaskState<T> & {
 | Property | Type | Description |
 | --- | --- | --- |
 | `data` | `T \| undefined` | Latest successful value. |
-| `error` | `Error \| undefined` | Latest non-cancel error. |
+| `error` | `Error \| undefined` | Latest execution error; detachment and aborts are excluded. |
 | `isLoading` | `boolean` | `true` while `run` is in flight. |
 | `isStale` | `boolean` | `true` before first successful resolve or after reset. |
 | `run` | `(...args: Args) => Promise<T>` | Runs the task and mirrors `Task.run` behavior. |
 | `fulfill` | `(data: T) => T` | Sets success state immediately. |
-| `cancel` | `() => void` | Cancels the in-flight run. |
+| `detach` | `() => void` | Detaches the active run without interrupting its execution. |
 | `reset` | `() => void` | Restores initial stale idle state. |
 
 ## Practical Use Cases

@@ -27,6 +27,7 @@ await userTask.run("42");
 | Export | Kind | What it does |
 | --- | --- | --- |
 | `Task` | Class | Provides reactive async state with latest-run-wins behavior. |
+| `TaskDetachedError` | Error class | Identifies a run detached from its still-running execution. |
 | `TaskFn` | Type | Represents the async function signature used by `Task.run`. |
 | `TaskState` | Type | Represents the task state snapshot shape. |
 | `TaskOperator` | Type | Represents a function wrapper used by `task.pipe(...)`. |
@@ -43,9 +44,9 @@ new Task<T, Args extends unknown[] = []>(fn: TaskFn<T, Args>)
 | --- | --- | --- |
 | `getState` | `() => TaskState<T>` | Returns the current state snapshot. |
 | `subscribe` | `(listener: (state: TaskState<T>) => void) => () => void` | Subscribes to state updates and emits the current state immediately. |
-| `run` | `(...args: Args) => Promise<T>` | Runs the task function and updates state. Rejects on failure or cancellation. |
+| `run` | `(...args: Args) => Promise<T>` | Runs the task function and updates state. Rejects on failure or detachment. |
 | `fulfill` | `(data: T) => T` | Sets success state immediately and returns `data`. |
-| `cancel` | `() => void` | Cancels the in-flight run, if any. |
+| `detach` | `() => void` | Detaches the active run without interrupting its underlying execution. |
 | `reset` | `() => void` | Resets to the initial stale idle state. |
 | `pipe` | Overloaded `pipe(...operators)` returning a typed `Task` chain | Returns a new task composed from this task function. |
 
@@ -74,6 +75,15 @@ type TaskState<T> = {
 };
 ```
 
+### `TaskDetachedError`
+
+```typescript
+new TaskDetachedError(message?: string)
+```
+
+Rejects a run when Gantryland detaches it from its underlying execution. It is
+distinct from an `AbortError` produced by application-controlled cancellation.
+
 ## Practical Use Cases
 
 ### Example: Load on Demand
@@ -94,15 +104,42 @@ const profileTask = new Task(async () => fetch("/api/profile").then((r) => r.jso
 profileTask.fulfill({ id: "42", name: "Local Name" });
 ```
 
-### Example: Cancel Superseded Work
+### Example: Detach Superseded Work
 
 ```typescript
+import { TaskDetachedError } from "@gantryland/task";
+
 const reportTask = new Task(async (id: string) =>
   fetch(`/api/reports/${id}`).then((r) => r.json()),
 );
 
-void reportTask.run("a");
-void reportTask.run("b");
+const firstRun = reportTask.run("a");
+const latestRun = reportTask.run("b");
+
+try {
+  await firstRun;
+} catch (error) {
+  if (!(error instanceof TaskDetachedError)) throw error;
+}
+
+await latestRun;
+```
+
+### Example: Application-Controlled Abort
+
+Pass cancellation resources through ordinary task arguments when the
+underlying operation needs to be interrupted:
+
+```typescript
+const downloadTask = new Task<Response, [string, AbortSignal]>(
+  (url, signal) => fetch(url, { signal }),
+);
+
+const controller = new AbortController();
+const run = downloadTask.run("/report.pdf", controller.signal);
+
+controller.abort();
+await run;
 ```
 
 ### Example: Derive a Piped Task
@@ -123,9 +160,11 @@ const hardenedTask = baseTask.pipe(
 ## Runtime Semantics
 
 - Starting `run(...args)` clears `error`, sets `isLoading: true`, and sets `isStale: false`.
-- If a later `run` starts before an earlier one settles, the earlier run is canceled.
-- Canceled runs reject with `AbortError` and do not write `error` to state.
+- If a later `run` starts before an earlier one settles, the earlier run is detached.
+- Detached runs reject with `TaskDetachedError` and do not write `error` to state.
+- Detachment does not interrupt the underlying task function; its eventual outcome is ignored.
+- An `AbortError` from the task function is treated as an application-controlled abort and does not write `error` to state.
 - Failed runs keep previous `data`, normalize non-`Error` throws, and write `error`.
-- `fulfill`, `cancel`, and `reset` cancel any in-flight run.
+- `fulfill`, `detach`, and `reset` detach any active run.
 - `getState` and `subscribe` expose immutable snapshots, not mutable internal state references.
 - `pipe` never mutates the source task; it always returns a new `Task` instance.

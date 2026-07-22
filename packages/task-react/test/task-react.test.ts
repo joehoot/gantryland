@@ -78,7 +78,7 @@ describe("task-react", () => {
     renderer?.unmount();
   });
 
-  it("useTask exposes run fulfill cancel and reset", async () => {
+  it("useTask exposes run fulfill detach and reset", async () => {
     const task = new Task<string, [string]>(
       async (value: string): Promise<string> => value,
     );
@@ -114,7 +114,7 @@ describe("task-react", () => {
     expect(latest?.isStale).toBe(true);
 
     await act(async () => {
-      latest?.cancel();
+      latest?.detach();
     });
 
     expect(latest?.isLoading).toBe(false);

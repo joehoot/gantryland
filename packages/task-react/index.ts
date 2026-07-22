@@ -7,7 +7,7 @@ export type TaskLike<T, Args extends unknown[] = []> = {
   subscribe: (listener: (state: TaskState<T>) => void) => () => void;
   run: (...args: Args) => Promise<T>;
   fulfill: (data: T) => T;
-  cancel: () => void;
+  detach: () => void;
   reset: () => void;
 };
 
@@ -15,7 +15,7 @@ export type TaskLike<T, Args extends unknown[] = []> = {
 export type UseTaskResult<T, Args extends unknown[] = []> = TaskState<T> & {
   run: (...args: Args) => Promise<T>;
   fulfill: (data: T) => T;
-  cancel: () => void;
+  detach: () => void;
   reset: () => void;
 };
 
@@ -39,14 +39,14 @@ export const useTask = <T, Args extends unknown[] = []>(
   const state = useTaskState(task);
   const run = useCallback((...args: Args) => task.run(...args), [task]);
   const fulfill = useCallback((data: T) => task.fulfill(data), [task]);
-  const cancel = useCallback(() => task.cancel(), [task]);
+  const detach = useCallback(() => task.detach(), [task]);
   const reset = useCallback(() => task.reset(), [task]);
 
   return {
     ...state,
     run,
     fulfill,
-    cancel,
+    detach,
     reset,
   };
 };
