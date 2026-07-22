@@ -166,6 +166,26 @@ describe("Task", () => {
     await expect(piped.run("x")).resolves.toBe("B(A(x))");
   });
 
+  it("pipe composes ten operators", async () => {
+    const task = new Task(async () => 0);
+    const increment = (taskFn: () => Promise<number>) => async () =>
+      (await taskFn()) + 1;
+    const piped = task.pipe(
+      increment,
+      increment,
+      increment,
+      increment,
+      increment,
+      increment,
+      increment,
+      increment,
+      increment,
+      increment,
+    );
+
+    await expect(piped.run()).resolves.toBe(10);
+  });
+
   it("pipe forwards args through operators", async () => {
     const task = new Task<string, [number, string]>(
       async (id, label) => `${id}:${label}`,

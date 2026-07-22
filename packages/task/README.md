@@ -48,7 +48,7 @@ new Task<T, Args extends unknown[] = []>(fn: TaskFn<T, Args>)
 | `fulfill` | `(data: T) => T` | Sets success state immediately and returns `data`. |
 | `detach` | `() => void` | Detaches the active run without interrupting its underlying execution. |
 | `reset` | `() => void` | Resets to the initial stale idle state. |
-| `pipe` | Overloaded `pipe(...operators)` returning a typed `Task` chain | Returns a new task composed from up to five operators. |
+| `pipe` | Overloaded `pipe(...operators)` returning a typed `Task` chain | Returns a new task composed from up to ten operators. |
 
 ### `TaskFn`
 
@@ -184,4 +184,4 @@ const hardenedTask = baseTask.pipe(
 - `getState` and `subscribe` expose shallowly frozen snapshots, not mutable internal state objects.
 - Subscribers run synchronously from a stable snapshot of the listener set.
 - Subscriber failures are reported asynchronously and never alter Task state or run results.
-- `pipe` accepts up to five operators, never mutates the source, and returns an independent `Task`.
+- `pipe` accepts up to ten operators, never mutates the source, and returns an independent `Task`.

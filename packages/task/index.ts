@@ -224,7 +224,7 @@ export class Task<T, Args extends unknown[] = []> {
     this.replaceState(createInitialState<T>());
   }
 
-  /** Compose up to five operators into an independent Task. */
+  /** Compose up to ten operators into an independent Task. */
   pipe(): Task<T, Args>;
   pipe<A>(operator1: TaskOperator<T, A, Args>): Task<A, Args>;
   pipe<A, B>(
@@ -249,6 +249,56 @@ export class Task<T, Args extends unknown[] = []> {
     operator4: TaskOperator<C, D, Args>,
     operator5: TaskOperator<D, E, Args>,
   ): Task<E, Args>;
+  pipe<A, B, C, D, E, F>(
+    operator1: TaskOperator<T, A, Args>,
+    operator2: TaskOperator<A, B, Args>,
+    operator3: TaskOperator<B, C, Args>,
+    operator4: TaskOperator<C, D, Args>,
+    operator5: TaskOperator<D, E, Args>,
+    operator6: TaskOperator<E, F, Args>,
+  ): Task<F, Args>;
+  pipe<A, B, C, D, E, F, G>(
+    operator1: TaskOperator<T, A, Args>,
+    operator2: TaskOperator<A, B, Args>,
+    operator3: TaskOperator<B, C, Args>,
+    operator4: TaskOperator<C, D, Args>,
+    operator5: TaskOperator<D, E, Args>,
+    operator6: TaskOperator<E, F, Args>,
+    operator7: TaskOperator<F, G, Args>,
+  ): Task<G, Args>;
+  pipe<A, B, C, D, E, F, G, H>(
+    operator1: TaskOperator<T, A, Args>,
+    operator2: TaskOperator<A, B, Args>,
+    operator3: TaskOperator<B, C, Args>,
+    operator4: TaskOperator<C, D, Args>,
+    operator5: TaskOperator<D, E, Args>,
+    operator6: TaskOperator<E, F, Args>,
+    operator7: TaskOperator<F, G, Args>,
+    operator8: TaskOperator<G, H, Args>,
+  ): Task<H, Args>;
+  pipe<A, B, C, D, E, F, G, H, I>(
+    operator1: TaskOperator<T, A, Args>,
+    operator2: TaskOperator<A, B, Args>,
+    operator3: TaskOperator<B, C, Args>,
+    operator4: TaskOperator<C, D, Args>,
+    operator5: TaskOperator<D, E, Args>,
+    operator6: TaskOperator<E, F, Args>,
+    operator7: TaskOperator<F, G, Args>,
+    operator8: TaskOperator<G, H, Args>,
+    operator9: TaskOperator<H, I, Args>,
+  ): Task<I, Args>;
+  pipe<A, B, C, D, E, F, G, H, I, J>(
+    operator1: TaskOperator<T, A, Args>,
+    operator2: TaskOperator<A, B, Args>,
+    operator3: TaskOperator<B, C, Args>,
+    operator4: TaskOperator<C, D, Args>,
+    operator5: TaskOperator<D, E, Args>,
+    operator6: TaskOperator<E, F, Args>,
+    operator7: TaskOperator<F, G, Args>,
+    operator8: TaskOperator<G, H, Args>,
+    operator9: TaskOperator<H, I, Args>,
+    operator10: TaskOperator<I, J, Args>,
+  ): Task<J, Args>;
   pipe(...operators: Array<TaskOperator<any, any, Args>>): Task<any, Args> {
     let taskFn: TaskFn<any, Args> = this.taskFn as TaskFn<any, Args>;
     for (const operator of operators) {
