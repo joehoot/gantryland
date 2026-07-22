@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { Task } from "../../task/index";
+import { Task, TaskDetachedError } from "../../task/index";
 import {
   TimeoutError,
   backoff,
   catchError,
+  catchErrorValue,
   debounce,
   flatMap,
   map,
@@ -60,6 +61,29 @@ describe("task-combinators", () => {
     await expect(taskFn()).resolves.toBe(4);
   });
 
+  it("operators preserve a promise boundary for synchronous throws", async () => {
+    const syncError = new Error("sync boom");
+    const throwing = () => {
+      throw syncError;
+    };
+    const taskFns: Array<() => Promise<unknown>> = [
+      map((value: unknown) => value)(throwing),
+      flatMap((value: unknown) => Promise.resolve(value))(throwing),
+      tap(() => {})(throwing),
+      tapError(() => {})(throwing),
+      tapAbort(() => {})(throwing),
+      mapError(() => new Error("mapped"))(throwing),
+      zip(throwing),
+      race(throwing),
+    ];
+
+    for (const taskFn of taskFns) {
+      const promise = taskFn();
+      expect(promise).toBeInstanceOf(Promise);
+      await expect(promise).rejects.toBeInstanceOf(Error);
+    }
+  });
+
   it("flatMap chains async work", async () => {
     const taskFn = flatMap((value: string) =>
       Promise.resolve(value.toUpperCase()),
@@ -74,7 +98,24 @@ describe("task-combinators", () => {
     expect(values).toEqual([3]);
   });
 
-  it("tapError runs on non-abort errors and rethrows", async () => {
+  it("tap awaits async side effects", async () => {
+    const sideEffect = createDeferred<void>();
+    let completed = false;
+    const taskFn = tap(async () => {
+      await sideEffect.promise;
+      completed = true;
+    })(async () => 3);
+
+    const promise = taskFn();
+    await flushMicrotasks();
+    expect(completed).toBe(false);
+
+    sideEffect.resolve();
+    await expect(promise).resolves.toBe(3);
+    expect(completed).toBe(true);
+  });
+
+  it("tapError runs on ordinary errors and rethrows", async () => {
     const errors: unknown[] = [];
     const err = new Error("boom");
     const taskFn = tapError((error) => errors.push(error))(async () => {
@@ -83,6 +124,26 @@ describe("task-combinators", () => {
 
     await expect(taskFn()).rejects.toBe(err);
     expect(errors).toEqual([err]);
+  });
+
+  it("tapError awaits async side effects", async () => {
+    const sideEffect = createDeferred<void>();
+    const error = new Error("boom");
+    let completed = false;
+    const taskFn = tapError(async () => {
+      await sideEffect.promise;
+      completed = true;
+    })(async () => {
+      throw error;
+    });
+
+    const promise = taskFn();
+    await flushMicrotasks();
+    expect(completed).toBe(false);
+
+    sideEffect.resolve();
+    await expect(promise).rejects.toBe(error);
+    expect(completed).toBe(true);
   });
 
   it("tapError normalizes non-Error throws", async () => {
@@ -113,7 +174,7 @@ describe("task-combinators", () => {
     expect(onAbort).not.toHaveBeenCalled();
   });
 
-  it("mapError transforms non-abort errors", async () => {
+  it("mapError transforms ordinary errors", async () => {
     const taskFn = mapError(() => new Error("wrapped"))(async () => {
       throw new Error("boom");
     });
@@ -147,12 +208,41 @@ describe("task-combinators", () => {
     await expect(taskFn()).resolves.toBe("fallback");
   });
 
+  it("catchErrorValue supports function-valued results", async () => {
+    const fallback = () => "function result";
+    const taskFn = catchErrorValue(fallback)(async () => {
+      throw new Error("boom");
+    });
+
+    await expect(taskFn()).resolves.toBe(fallback);
+  });
+
   it("catchError does not swallow AbortError", async () => {
-    const taskFn = catchError("fallback")(async () => {
+    const taskFn = catchError(() => "fallback")(async () => {
       throw createAbortError();
     });
 
     await expect(taskFn()).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("error policies pass TaskDetachedError through", async () => {
+    const detachedError = new TaskDetachedError();
+    const taskFn = vi.fn(async () => {
+      throw detachedError;
+    });
+    const onError = vi.fn();
+    const mapFailure = vi.fn(() => new Error("mapped"));
+    const recover = vi.fn(() => "fallback");
+
+    await expect(tapError(onError)(taskFn)()).rejects.toBe(detachedError);
+    await expect(mapError(mapFailure)(taskFn)()).rejects.toBe(detachedError);
+    await expect(catchError(recover)(taskFn)()).rejects.toBe(detachedError);
+    await expect(retry(2)(taskFn)()).rejects.toBe(detachedError);
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(mapFailure).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled();
+    expect(taskFn).toHaveBeenCalledTimes(4);
   });
 
   it("retry retries failures and succeeds", async () => {
@@ -177,23 +267,42 @@ describe("task-combinators", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it("retry rejects negative attempts", async () => {
-    const taskFn = retry(-5)(async () => "ok");
-    await expect(taskFn()).rejects.toThrow(
+  it("retry awaits onRetry before the next execution", async () => {
+    const retryReady = createDeferred<void>();
+    let attempts = 0;
+    const taskFn = retry(1, {
+      onRetry: async () => {
+        await retryReady.promise;
+      },
+    })(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("boom");
+      return "ok";
+    });
+
+    const promise = taskFn();
+    await flushMicrotasks();
+    expect(attempts).toBe(1);
+
+    retryReady.resolve();
+    await expect(promise).resolves.toBe("ok");
+    expect(attempts).toBe(2);
+  });
+
+  it("retry rejects negative attempts", () => {
+    expect(() => retry(-5)(async () => "ok")).toThrow(
       "retry attempts must be a non-negative finite integer",
     );
   });
 
-  it("retry rejects NaN attempts", async () => {
-    const taskFn = retry(Number.NaN)(async () => "ok");
-    await expect(taskFn()).rejects.toThrow(
+  it("retry rejects NaN attempts", () => {
+    expect(() => retry(Number.NaN)(async () => "ok")).toThrow(
       "retry attempts must be a non-negative finite integer",
     );
   });
 
-  it("retry rejects infinite attempts", async () => {
-    const taskFn = retry(Number.POSITIVE_INFINITY)(async () => "ok");
-    await expect(taskFn()).rejects.toThrow(
+  it("retry rejects infinite attempts", () => {
+    expect(() => retry(Number.POSITIVE_INFINITY)(async () => "ok")).toThrow(
       "retry attempts must be a non-negative finite integer",
     );
   });
@@ -204,6 +313,14 @@ describe("task-combinators", () => {
     });
 
     await expect(taskFn()).rejects.toMatchObject({ message: "boom" });
+  });
+
+  it("retry preserves message from object-shaped failures", async () => {
+    const taskFn = retry(0)(async () => {
+      throw { message: "object boom" };
+    });
+
+    await expect(taskFn()).rejects.toMatchObject({ message: "object boom" });
   });
 
   it("timeout resolves before deadline", async () => {
@@ -243,6 +360,12 @@ describe("task-combinators", () => {
     );
   });
 
+  it("timeout rejects delays beyond the runtime timer limit", () => {
+    expect(() => timeout(2_147_483_648)(async () => "ok")).toThrow(
+      "timeout ms must not exceed 2147483647",
+    );
+  });
+
   it("timeout normalizes non-Error throws", async () => {
     const taskFn = timeout(20)(async () => {
       throw "boom";
@@ -265,6 +388,15 @@ describe("task-combinators", () => {
     });
 
     await expect(taskFn()).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("timeout passes TaskDetachedError through", async () => {
+    const detachedError = new TaskDetachedError();
+    const taskFn = timeout(20)(async () => {
+      throw detachedError;
+    });
+
+    await expect(taskFn()).rejects.toBe(detachedError);
   });
 
   it("timeout does not cancel underlying operation", async () => {
@@ -374,13 +506,10 @@ describe("task-combinators", () => {
     await expect(taskFn()).rejects.toMatchObject({ message: "boom" });
   });
 
-  it("retryWhen rejects NaN maxAttempts", async () => {
-    const taskFn = retryWhen(() => true, { maxAttempts: Number.NaN })(
-      async () => "ok",
-    );
-    await expect(taskFn()).rejects.toThrow(
-      "retryWhen maxAttempts must be a non-negative finite integer",
-    );
+  it("retryWhen rejects NaN maxAttempts", () => {
+    expect(() =>
+      retryWhen(() => true, { maxAttempts: Number.NaN })(async () => "ok"),
+    ).toThrow("retryWhen maxAttempts must be a non-negative finite integer");
   });
 
   it("retryWhen rejects invalid delayMs", async () => {
@@ -392,6 +521,18 @@ describe("task-combinators", () => {
     });
     await expect(taskFn()).rejects.toThrow(
       "retryWhen delayMs must be a non-negative finite number",
+    );
+  });
+
+  it("retryWhen rejects delays beyond the runtime timer limit", async () => {
+    const taskFn = retryWhen(() => true, {
+      maxAttempts: 1,
+      delayMs: () => 2_147_483_648,
+    })(async () => {
+      throw new Error("boom");
+    });
+    await expect(taskFn()).rejects.toThrow(
+      "retryWhen delayMs must not exceed 2147483647",
     );
   });
 
@@ -434,6 +575,40 @@ describe("task-combinators", () => {
     await expect(promise).resolves.toBe("ok");
     expect(attempts).toBe(2);
     vi.useRealTimers();
+  });
+
+  it("backoff awaits async policy hooks", async () => {
+    const shouldRetryReady = createDeferred<void>();
+    const onRetryReady = createDeferred<void>();
+    let attempts = 0;
+    const taskFn = backoff({
+      attempts: 1,
+      delayMs: 0,
+      shouldRetry: async (_err, attempt) => {
+        expect(attempt).toBe(1);
+        await shouldRetryReady.promise;
+        return true;
+      },
+      onRetry: async () => {
+        await onRetryReady.promise;
+      },
+    })(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("boom");
+      return "ok";
+    });
+
+    const promise = taskFn();
+    await flushMicrotasks();
+    expect(attempts).toBe(1);
+
+    shouldRetryReady.resolve();
+    await flushMicrotasks();
+    expect(attempts).toBe(1);
+
+    onRetryReady.resolve();
+    await expect(promise).resolves.toBe("ok");
+    expect(attempts).toBe(2);
   });
 
   it("backoff rejects invalid attempts", () => {
@@ -517,6 +692,12 @@ describe("task-combinators", () => {
     ).toThrow("debounce waitMs must be a non-negative finite number");
   });
 
+  it("debounce rejects delays beyond the runtime timer limit", () => {
+    expect(() =>
+      debounce<string>({ waitMs: 2_147_483_648 })(async () => "ok"),
+    ).toThrow("debounce waitMs must not exceed 2147483647");
+  });
+
   it("throttle reuses in-flight promise within window", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2024-01-01T00:00:00.000Z"));
@@ -540,6 +721,37 @@ describe("task-combinators", () => {
     await flushMicrotasks();
     expect(taskFn).toHaveBeenCalledTimes(2);
     await third;
+    vi.useRealTimers();
+  });
+
+  it("throttle keeps a newer in-flight execution after an older one settles", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const firstRun = createDeferred<string>();
+    const secondRun = createDeferred<string>();
+    const taskFn = vi
+      .fn<() => Promise<string>>()
+      .mockReturnValueOnce(firstRun.promise)
+      .mockReturnValueOnce(secondRun.promise);
+    const throttled = throttle<string>({ windowMs: 100 })(taskFn);
+
+    const first = throttled();
+    await flushMicrotasks();
+
+    vi.setSystemTime(101);
+    const second = throttled();
+    await flushMicrotasks();
+
+    firstRun.resolve("first");
+    await expect(first).resolves.toBe("first");
+
+    vi.setSystemTime(110);
+    const coalesced = throttled();
+    expect(coalesced).toBe(second);
+    expect(taskFn).toHaveBeenCalledTimes(2);
+
+    secondRun.resolve("second");
+    await expect(second).resolves.toBe("second");
     vi.useRealTimers();
   });
 
